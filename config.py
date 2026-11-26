@@ -83,6 +83,11 @@ class Settings:
     request_delay_max: float = field(default_factory=lambda: _float_env("REQUEST_DELAY_MAX", 6.0))
     request_timeout: float = field(default_factory=lambda: _float_env("REQUEST_TIMEOUT", 25.0))
 
+    falabella_interval_minutes: int = field(default_factory=lambda: _int_env("FALABELLA_INTERVAL_MINUTES", 15) or 15)
+    solotodo_products_refresh_minutes: int = field(
+        default_factory=lambda: _int_env("SOLOTODO_PRODUCTS_REFRESH_MINUTES", 60) or 60)
+    block_cooldown_minutes: int = field(default_factory=lambda: _int_env("BLOCK_COOLDOWN_MINUTES", 30) or 30)
+
     enable_solotodo: bool = field(default_factory=lambda: _bool_env("ENABLE_SOLOTODO", True))
     enable_falabella: bool = field(default_factory=lambda: _bool_env("ENABLE_FALABELLA", True))
 
