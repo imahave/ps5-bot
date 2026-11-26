@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Iterable
@@ -136,9 +137,15 @@ def classify_model(name: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+class BlockedError(RuntimeError):
+    """La tienda respondió 403/429: hay que darle un descanso a esa fuente."""
+
+
 class PoliteClient:
     def __init__(self, settings: Settings):
         self.s = settings
+        # Un navegador real mantiene el mismo User-Agent durante toda la sesión
+        self.user_agent = random.choice(USER_AGENTS)
         self._client = httpx.AsyncClient(
             timeout=settings.request_timeout,
             follow_redirects=True,
@@ -150,7 +157,7 @@ class PoliteClient:
 
     def _headers(self, accept_json: bool, referer: str | None) -> dict[str, str]:
         h = {
-            "User-Agent": random.choice(USER_AGENTS),
+            "User-Agent": self.user_agent,
             "Accept-Language": "es-CL,es;q=0.9,en;q=0.7",
             "Accept": "application/json, text/plain, */*" if accept_json
             else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -181,14 +188,16 @@ class PoliteClient:
                 r = await self._client.get(
                     url, params=params, headers=self._headers(accept_json, referer)
                 )
-                if r.status_code in (429, 500, 502, 503, 504):
+                if r.status_code == 429:
+                    raise BlockedError(f"HTTP 429 (demasiadas consultas) en {url}")
+                if r.status_code in (500, 502, 503, 504):
                     wait = float(r.headers.get("Retry-After", 0) or 0) or (2 ** attempt) * 3
                     log.warning("HTTP %s en %s; reintento %s/%s en %.0fs",
                                 r.status_code, url, attempt, retries, wait)
                     await asyncio.sleep(wait + random.uniform(0, 3))
                     continue
                 if r.status_code == 403:
-                    log.warning("HTTP 403 (posible WAF) en %s", url)
+                    raise BlockedError(f"HTTP 403 (posible bloqueo) en {url}")
                 if 400 <= r.status_code < 500:
                     # Error del cliente (404, 403...): reintentar no sirve
                     raise RuntimeError(f"HTTP {r.status_code} en {url}")
@@ -248,6 +257,9 @@ class SoloTodoScraper(BaseScraper):
         super().__init__(client, settings)
         self._stores: dict[str, str] = {}
         self._warned_shape = False
+        self._products: dict[int, str] = {}
+        self._products_at = 0.0
+        self.products_refresh_s = settings.solotodo_products_refresh_minutes * 60
 
     # -- tiendas ------------------------------------------------------------
     async def _load_stores(self) -> None:
@@ -264,6 +276,8 @@ class SoloTodoScraper(BaseScraper):
                 if st.get("id") is not None:
                     self._stores[str(st["id"])] = name
             log.info("SoloTodo: %s tiendas cargadas", len(items or []))
+        except BlockedError:
+            raise
         except Exception as exc:  # noqa: BLE001
             log.warning("SoloTodo: no se pudieron cargar tiendas: %s", exc)
 
@@ -313,6 +327,8 @@ class SoloTodoScraper(BaseScraper):
                 try:
                     r = await self.http.get(url, params=params)
                     data = r.json()
+                except BlockedError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     log.warning("SoloTodo: búsqueda '%s' falló: %s", q, exc)
                     break
@@ -342,6 +358,8 @@ class SoloTodoScraper(BaseScraper):
                     product = row.get("product", {})
                     for ent in row.get("entities", []):
                         pairs.append((product, ent))
+            except BlockedError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("SoloTodo: available_entities falló (%s); uso /entities/", exc)
                 for pid in chunk:
@@ -354,13 +372,21 @@ class SoloTodoScraper(BaseScraper):
                         data = r.json()
                         for ent in data.get("results", data) if isinstance(data, dict) else data:
                             pairs.append((ent.get("product") or {"id": pid}, ent))
+                    except BlockedError:
+                        raise
                     except Exception as exc2:  # noqa: BLE001
                         log.warning("SoloTodo: /entities/ producto %s falló: %s", pid, exc2)
         return pairs
 
     async def fetch(self) -> list[Offer]:
         await self._load_stores()
-        products = await self._find_products()
+        # La lista de productos cambia poco: se busca 1 vez por hora y se reutiliza.
+        # En cada ciclo solo se consultan los precios (1-2 consultas en total).
+        if not self._products or time.monotonic() - self._products_at > self.products_refresh_s:
+            found = await self._find_products()
+            if found:
+                self._products, self._products_at = found, time.monotonic()
+        products = self._products
         if not products:
             raise RuntimeError("SoloTodo no devolvió productos (¿API caída o cambió?)")
         pairs = await self._available_entities(list(products))
@@ -446,6 +472,8 @@ class FalabellaScraper(BaseScraper):
             results = (r.json().get("data") or {}).get("results") or []
             if results:
                 return results
+        except BlockedError:
+            raise
         except Exception as exc:  # noqa: BLE001
             if "404" in str(exc):
                 FalabellaScraper._api_dead = True
@@ -485,6 +513,8 @@ class FalabellaScraper(BaseScraper):
         for q in self.QUERIES:
             try:
                 items = await self._search(q)
+            except BlockedError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 errors += 1
                 log.warning("Falabella: búsqueda '%s' falló: %s", q, exc)
@@ -526,30 +556,75 @@ class FalabellaScraper(BaseScraper):
 # ---------------------------------------------------------------------------
 
 
-async def collect_offers(settings: Settings) -> tuple[list[Offer], set[str]]:
-    """Consulta todas las fuentes. Devuelve (ofertas_deduplicadas, fuentes_ok)."""
-    client = PoliteClient(settings)
-    scrapers: list[BaseScraper] = []
-    if settings.enable_solotodo:
-        scrapers.append(SoloTodoScraper(client, settings))
-    if settings.enable_falabella:
-        scrapers.append(FalabellaScraper(client, settings))
+class Collector:
+    """Mantiene la sesión HTTP y decide qué fuente consultar en cada ciclo.
 
-    all_offers: list[Offer] = []
-    ok_sources: set[str] = set()
-    try:
-        for sc in scrapers:  # secuencial a propósito: menos ruido para los WAF
+    - SoloTodo (agrega 300+ tiendas) se consulta en cada ciclo con muy pocas consultas.
+    - Falabella directo se consulta con menos frecuencia (FALABELLA_INTERVAL_MINUTES).
+    - Si una tienda responde 403/429, esa fuente descansa BLOCK_COOLDOWN_MINUTES.
+    - Si falla varias veces seguidas, también descansa un rato.
+    """
+
+    def __init__(self, settings: Settings):
+        self.s = settings
+        self.client = PoliteClient(settings)
+        self.scrapers: list[BaseScraper] = []
+        if settings.enable_solotodo:
+            self.scrapers.append(SoloTodoScraper(self.client, settings))
+        if settings.enable_falabella:
+            self.scrapers.append(FalabellaScraper(self.client, settings))
+        self.every_s = {
+            "solotodo": 0.0,
+            "falabella": settings.falabella_interval_minutes * 60,
+        }
+        self.next_at: dict[str, float] = {}
+        self.cooldown_until: dict[str, float] = {}
+        self.failures: dict[str, int] = {}
+
+    async def close(self) -> None:
+        await self.client.close()
+
+    async def collect(self, force_all: bool = False) -> tuple[list[Offer], set[str]]:
+        now = time.monotonic()
+        all_offers: list[Offer] = []
+        ok_sources: set[str] = set()
+        for sc in self.scrapers:  # secuencial a propósito: menos ruido para los WAF
+            src = sc.source
+            if now < self.cooldown_until.get(src, 0):
+                log.info("%s en pausa por %.0f min más (evitar bloqueo)", src,
+                         (self.cooldown_until[src] - now) / 60)
+                continue
+            if not force_all and now < self.next_at.get(src, 0):
+                continue
             try:
                 all_offers.extend(await sc.fetch())
-                ok_sources.add(sc.source)
+                ok_sources.add(src)
+                self.failures[src] = 0
+                self.next_at[src] = time.monotonic() + self.every_s.get(src, 0)
+            except BlockedError as exc:
+                mins = self.s.block_cooldown_minutes
+                self.cooldown_until[src] = time.monotonic() + mins * 60
+                log.warning("%s pidió bajar el ritmo (%s): pausa de %s min", src, exc, mins)
             except Exception as exc:  # noqa: BLE001
-                log.error("Fuente %s falló: %s", sc.source, exc)
-    finally:
-        await client.close()
+                self.failures[src] = self.failures.get(src, 0) + 1
+                log.error("Fuente %s falló (%s seguidas): %s", src, self.failures[src], exc)
+                if self.failures[src] >= 3:
+                    self.cooldown_until[src] = time.monotonic() + 10 * 60
+                    self.failures[src] = 0
+                    log.warning("%s: 3 fallas seguidas, pausa de 10 min", src)
 
-    # Deduplicación: misma oferta vista por SoloTodo y por la tienda -> menor precio
-    best: dict[str, Offer] = {}
-    for o in all_offers:
-        if o.product_id not in best or o.price < best[o.product_id].price:
-            best[o.product_id] = o
-    return list(best.values()), ok_sources
+        # Deduplicación: misma oferta vista por SoloTodo y por la tienda -> menor precio
+        best: dict[str, Offer] = {}
+        for o in all_offers:
+            if o.product_id not in best or o.price < best[o.product_id].price:
+                best[o.product_id] = o
+        return list(best.values()), ok_sources
+
+
+async def collect_offers(settings: Settings) -> tuple[list[Offer], set[str]]:
+    """Revisión única de todas las fuentes (modo --once)."""
+    collector = Collector(settings)
+    try:
+        return await collector.collect(force_all=True)
+    finally:
+        await collector.close()
