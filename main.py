@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from datetime import datetime
@@ -13,16 +14,20 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from config import HARD_PRICE_CAP_CLP, MODEL_LABELS, TZ_CHILE, settings
 from database import OffersDB, now_utc_iso, should_notify
 from notifier import TelegramNotifier, esc
-from scraper import Offer, collect_offers, fmt_clp
+from scraper import Collector, Offer, collect_offers, fmt_clp
 from weekly import maybe_send_weekly_summary
 
 log = logging.getLogger("ps5bot")
 
 
-async def run_check(db: OffersDB, notifier: TelegramNotifier, force_summary: bool = False) -> None:
+async def run_check(db: OffersDB, notifier: TelegramNotifier, force_summary: bool = False,
+                    collector: Collector | None = None) -> None:
     scan_started = now_utc_iso()
     log.info("=== Iniciando revisión de precios ===")
-    offers, ok_sources = await collect_offers(settings)
+    if collector is not None:
+        offers, ok_sources = await collector.collect()
+    else:
+        offers, ok_sources = await collect_offers(settings)
 
     sent = 0
     for o in sorted(offers, key=lambda x: x.price):
@@ -100,12 +105,13 @@ async def main_async(args: argparse.Namespace) -> None:
     if settings.send_startup_message:
         await notifier.send(startup_text())
 
+    collector = Collector(settings)  # sesión HTTP persistente entre ciclos
     scheduler = AsyncIOScheduler(timezone=TZ_CHILE)
     scheduler.add_job(
-        run_check, "interval", args=[db, notifier],
+        run_check, "interval", args=[db, notifier], kwargs={"collector": collector},
         minutes=settings.check_interval_minutes,
         next_run_time=datetime.now(TZ_CHILE),   # primera ejecución inmediata
-        jitter=60,                               # +/- 60 s aleatorio entre ciclos
+        jitter=min(60, settings.check_interval_minutes * 10),  # pequeña variación aleatoria
         max_instances=1, coalesce=True, misfire_grace_time=300,
         id="ps5_check",
     )
@@ -119,10 +125,16 @@ async def main_async(args: argparse.Namespace) -> None:
             loop.add_signal_handler(sig, stop.set)
         except NotImplementedError:  # Windows
             pass
+    # Límite de duración (lo usa GitHub Actions, que corta los trabajos a las 6 h)
+    max_runtime = int(os.getenv("MAX_RUNTIME_MINUTES", "0") or 0)
+    if max_runtime > 0:
+        loop.call_later(max_runtime * 60, stop.set)
+        log.info("Se detendrá solo en %s min.", max_runtime)
     try:
         await stop.wait()
     finally:
         scheduler.shutdown(wait=False)
+        await collector.close()
         log.info("Bot detenido.")
 
 
